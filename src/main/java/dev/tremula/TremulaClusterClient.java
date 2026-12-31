@@ -19,6 +19,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -394,6 +395,7 @@ public final class TremulaClusterClient implements TremulaOperations {
             return executeWrite(request);
         }
         int attempts = 0;
+        boolean sent = false;
         while (true) {
             attempts++;
             try {
@@ -402,8 +404,9 @@ public final class TremulaClusterClient implements TremulaOperations {
                 NodeInfo target = target(snap, request, slot, false);
                 return sendTo(target, client -> client.call(request));
             } catch (RuntimeException ex) {
+                sent |= !(ex instanceof NotSentException);
                 if (!isTemporary(ex) || !canRepeat(request, ex) || attempts >= READ_ATTEMPTS || closed.get()) {
-                    throw ex;
+                    throw honest(ex, sent);
                 }
             }
             tryElsewhere(attempts);
@@ -418,6 +421,7 @@ public final class TremulaClusterClient implements TremulaOperations {
         try {
             long deadline = writeTimeout != null ? monotonicMs() + writeTimeout.toMillis() : Long.MAX_VALUE;
             int attempts = 0;
+            boolean sent = false;
             while (true) {
                 attempts++;
                 try {
@@ -430,8 +434,9 @@ public final class TremulaClusterClient implements TremulaOperations {
                     }
                     return result;
                 } catch (RuntimeException ex) {
+                    sent |= !(ex instanceof NotSentException);
                     if (!isTemporary(ex) || closed.get() || monotonicMs() > deadline) {
-                        throw ex;
+                        throw honest(ex, sent);
                     }
                 }
                 tryElsewhere(attempts);
@@ -469,6 +474,7 @@ public final class TremulaClusterClient implements TremulaOperations {
             long deadline = writeTimeout != null ? monotonicMs() + writeTimeout.toMillis() : Long.MAX_VALUE;
             int attempts = 0;
             RuntimeException refused = null;
+            boolean sent = false;
             while (!remaining.isEmpty()) {
                 attempts++;
                 TopologySnapshot cur = snapshot;
@@ -485,9 +491,10 @@ public final class TremulaClusterClient implements TremulaOperations {
                 GroupOutcome outcome = runGroups(cur, identified, curSlots, remaining, results);
                 remaining = outcome.failedIndices();
                 refused = refused == null ? outcome.refused() : refused;
+                sent |= outcome.sent();
                 if (outcome.temporaryError() != null) {
                     if (closed.get() || monotonicMs() > deadline) {
-                        throw outcome.temporaryError();
+                        throw honest(outcome.temporaryError(), sent);
                     }
                     tryElsewhere(attempts);
                 }
@@ -501,8 +508,11 @@ public final class TremulaClusterClient implements TremulaOperations {
         }
     }
 
-    /** {@code refused} is what the server has answered to a request that changes plugins, and that isn't repeated. */
-    private record GroupOutcome(List<Integer> failedIndices, RuntimeException temporaryError, RuntimeException refused) {
+    /**
+     * @param refused what the server has answered to a request that changes plugins, and that isn't repeated
+     * @param sent    whether any of the requests may have been sent
+     */
+    private record GroupOutcome(List<Integer> failedIndices, RuntimeException temporaryError, RuntimeException refused, boolean sent) {
     }
 
     private GroupOutcome runGroups(
@@ -525,7 +535,7 @@ public final class TremulaClusterClient implements TremulaOperations {
         } else {
             List<CompletableFuture<List<TremulaClient.Outcome>>> futures = new ArrayList<>(groups.size());
             groups.forEach((node, group) ->
-                    futures.add(CompletableFuture.supplyAsync(() -> runGroup(node, group, requests), executor)));
+                    futures.add(startGroup(node, group, requests)));
             for (CompletableFuture<List<TremulaClient.Outcome>> future : futures) {
                 outcomes.add(future.join());
             }
@@ -578,7 +588,24 @@ public final class TremulaClusterClient implements TremulaOperations {
             throw fatal;
         }
         Collections.sort(failed);
-        return new GroupOutcome(failed, temporary, refused);
+        boolean sent = outcomes.stream().flatMap(List::stream).anyMatch(outcome -> !(outcome.error() instanceof NotSentException));
+        return new GroupOutcome(failed, temporary, refused, sent);
+    }
+
+    private CompletableFuture<List<TremulaClient.Outcome>> startGroup(NodeInfo node, List<Integer> group, List<Request> requests) {
+        try {
+            return CompletableFuture.supplyAsync(() -> runGroup(node, group, requests), executor);
+        } catch (RejectedExecutionException ex) {
+            NotSentException error = new NotSentException("Cluster client is closed", ex);
+            return CompletableFuture.completedFuture(Collections.nCopies(group.size(), new TremulaClient.Outcome(null, error)));
+        }
+    }
+
+    /** A {@link NotSentException} only gets out if certainly nothing was sent, not even by another attempt or to another node. */
+    private static RuntimeException honest(RuntimeException error, boolean sent) {
+        return sent && error instanceof NotSentException
+                ? new TremulaException("Something may have been sent before: " + error.getMessage(), error)
+                : error;
     }
 
     private List<TremulaClient.Outcome> runGroup(NodeInfo node, List<Integer> group, List<Request> requests) {

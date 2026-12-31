@@ -171,7 +171,7 @@ public final class TremulaClient extends TremulaConnection implements TremulaOpe
             RuntimeException error = outcome.error();
             if (error instanceof NotSentException && !results.isEmpty()) {
                 // The requests before this one were sent.
-                throw new TremulaException("Pipeline was interrupted: " + error.getMessage(), new IOException(error.getMessage(), error));
+                throw new TremulaException("Pipeline was interrupted: " + error.getMessage(), error);
             }
             if (error != null) {
                 throw error;
