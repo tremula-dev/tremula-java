@@ -155,25 +155,53 @@ public final class TremulaClient extends TremulaConnection implements TremulaOpe
         if (requests.isEmpty()) {
             return Collections.emptyList();
         }
-        List<Object> results = new ArrayList<>(requests.size());
-        int offset = 0;
-        while (offset < requests.size()) {
-            int count = Math.min(MAX_PIPELINE_BATCH, requests.size() - offset);
-            try {
-                pipelineBatch(requests, offset, count, results);
-            } catch (NotSentException ex) {
-                if (offset == 0) {
-                    throw ex;
-                }
-                // The requests before these were sent.
-                throw new TremulaException("Pipeline was interrupted: " + ex.getMessage(), new IOException(ex.getMessage(), ex));
+        List<Outcome> outcomes = pipelineOutcomes(requests);
+        List<Object> results = new ArrayList<>(outcomes.size());
+        for (Outcome outcome : outcomes) {
+            RuntimeException error = outcome.error();
+            if (error instanceof NotSentException && !results.isEmpty()) {
+                // The requests before this one were sent.
+                throw new TremulaException("Pipeline was interrupted: " + error.getMessage(), new IOException(error.getMessage(), error));
             }
-            offset += count;
+            if (error != null) {
+                throw error;
+            }
+            results.add(outcome.value());
         }
         return results;
     }
 
-    private void pipelineBatch(List<Request> requests, int offset, int count, List<Object> results) {
+    /** What came of one request of a pipeline: a value, or its own error. */
+    record Outcome(Object value, RuntimeException error) {
+    }
+
+    /**
+     * Like {@link #pipeline(List)}, but tells the requests that were answered from those that failed, and from those that
+     * certainly weren't sent, which have a {@link NotSentException}.
+     */
+    List<Outcome> pipelineOutcomes(List<Request> requests) {
+        List<Outcome> outcomes = new ArrayList<>(requests.size());
+        RuntimeException failure = null;
+        while (failure == null && outcomes.size() < requests.size()) {
+            int offset = outcomes.size();
+            int count = Math.min(MAX_PIPELINE_BATCH, requests.size() - offset);
+            try {
+                failure = pipelineBatch(requests, offset, count, outcomes);
+            } catch (RuntimeException ex) {
+                failure = ex;
+                outcomes.addAll(Collections.nCopies(count, new Outcome(null, ex)));
+            }
+        }
+        int left = requests.size() - outcomes.size();
+        if (left > 0) {
+            NotSentException error = new NotSentException("A request before this one failed: " + failure.getMessage(), failure);
+            outcomes.addAll(Collections.nCopies(left, new Outcome(null, error)));
+        }
+        return outcomes;
+    }
+
+    /** Returns the first error, if any. */
+    private RuntimeException pipelineBatch(List<Request> requests, int offset, int count, List<Outcome> outcomes) {
         // Before any id is taken, because a value that can't be encoded would leave them in use forever.
         List<byte[]> payloads = new ArrayList<>(count);
         for (int i = 0; i < count; i++) {
@@ -191,9 +219,18 @@ public final class TremulaClient extends TremulaConnection implements TremulaOpe
             shutDown("Pipeline was interrupted: " + ex.getMessage(), ex);
             throw ex;
         }
-        for (int i = 0; i < count; i++) {
-            results.add(unwrapFrame(awaitFuture(futures.get(i), null)));
+        RuntimeException first = null;
+        for (CompletableFuture<Frame> future : futures) {
+            try {
+                outcomes.add(new Outcome(unwrapFrame(awaitFuture(future, null)), null));
+            } catch (RuntimeException ex) {
+                outcomes.add(new Outcome(null, ex));
+                if (first == null) {
+                    first = ex;
+                }
+            }
         }
+        return first;
     }
 
     // --- Live Push Subscriptions ---

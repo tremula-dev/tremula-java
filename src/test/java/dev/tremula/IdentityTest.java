@@ -13,12 +13,14 @@ import java.time.Duration;
 import java.util.AbstractList;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Consumer;
 import java.util.stream.IntStream;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -167,7 +169,7 @@ class IdentityTest {
     @Test
     void repeatedRequestsKeepIdentityAndWriteId() {
         IdentifiedClusterClient view = cluster.withIdentity(ANN);
-        for (FakeServer.Failure failure : FakeServer.Failure.values()) {
+        for (FakeServer.Failure failure : List.of(FakeServer.Failure.TRYAGAIN, FakeServer.Failure.DISCONNECT)) {
             server.failures.add(failure);
             view.callMethod("sales.shoes.reserve", Map.of("quantity", 2L));
             List<List<Object>> sent = server.take();
@@ -188,7 +190,7 @@ class IdentityTest {
     @Test
     void aRollBackIsNotRepeated() {
         Request rollBack = Request.of("plugin.attach", null, null, Map.of("pattern", "a.*", "name", "g", "former", true));
-        for (FakeServer.Failure failure : FakeServer.Failure.values()) {
+        for (FakeServer.Failure failure : List.of(FakeServer.Failure.TRYAGAIN, FakeServer.Failure.DISCONNECT)) {
             server.failures.add(failure);
             assertThrows(TremulaException.class, () -> cluster.pluginRollBack("a.*", "g"));
             assertEquals(1, server.take().size());
@@ -199,6 +201,67 @@ class IdentityTest {
             server.failures.add(failure);
             cluster.pluginAttach("a.*", "g");
             assertEquals(2, server.take().size());
+        }
+    }
+
+    @Test
+    void anAnsweredRollBackIsKeptWhileTheOthersAreRepeated() {
+        Request rollBack = Request.of("plugin.attach", null, "done", Map.of("former", true));
+        Request set = Request.of("set", "a", 1L);
+        FakeServer.Failure none = FakeServer.Failure.NONE;
+        FakeServer.Failure tryAgain = FakeServer.Failure.TRYAGAIN;
+        FakeServer.Failure disconnect = FakeServer.Failure.DISCONNECT;
+
+        for (FakeServer.Failure failure : List.of(tryAgain, disconnect)) {
+            server.failures.addAll(List.of(none, failure));
+            assertEquals(Arrays.asList("done", null), cluster.pipeline(List.of(rollBack, set)));
+            assertEquals(List.of("plugin.attach", "set", "set"), takeOps());
+        }
+        server.failures.addAll(List.of(tryAgain, none));
+        assertEquals(Arrays.asList(null, "done"), cluster.pipeline(List.of(set, rollBack)));
+        assertEquals(List.of("set", "plugin.attach", "set"), takeOps());
+
+        // Its own error is final, whatever happens to the others.
+        for (FakeServer.Failure other : List.of(none, tryAgain)) {
+            server.failures.addAll(List.of(tryAgain, other));
+            assertThrows(TremulaClientException.class, () -> cluster.pipeline(List.of(rollBack, set)));
+            assertEquals(List.of("plugin.attach", "set"), takeOps());
+            server.failures.addAll(List.of(other, tryAgain));
+            assertThrows(TremulaClientException.class, () -> cluster.pipeline(List.of(set, rollBack)));
+            assertEquals(List.of("set", "plugin.attach"), takeOps());
+        }
+
+        // It wasn't sent the first time.
+        List<Request> many = new ArrayList<>(Collections.nCopies(TremulaClient.MAX_PIPELINE_BATCH, set));
+        many.add(rollBack);
+        server.failures.add(tryAgain);
+        assertEquals("done", cluster.pipeline(many).get(many.size() - 1));
+        assertEquals(1, takeOps().stream().filter("plugin.attach"::equals).count());
+    }
+
+    private List<Object> takeOps() {
+        return server.take().stream().map(request -> request.get(0)).toList();
+    }
+
+    @Test
+    void nothingConnectsAgainAfterClose() throws Exception {
+        List<Consumer<TremulaClusterClient>> all = List.of(
+                c -> c.call(Request.of("get", "a")),
+                c -> c.call(Request.of("set", "a", 1L)),
+                c -> c.pipeline(List.of(Request.of("get", "a"), Request.of("set", "a", 1L))),
+                TremulaClusterClient::refresh);
+        for (Consumer<TremulaClusterClient> action : all.subList(0, 3)) {
+            TremulaClusterClient closing = TremulaClusterClient.connect("127.0.0.1", server.port());
+            closing.call(Request.of("get", "a"));
+            int before = server.connectionCount();
+            server.hooks.add(closing::close);
+            server.failures.add(FakeServer.Failure.TRYAGAIN);
+            assertThrows(RuntimeException.class, () -> action.accept(closing));
+            for (Consumer<TremulaClusterClient> later : all) {
+                assertThrows(RuntimeException.class, () -> later.accept(closing));
+            }
+            Thread.sleep(100);
+            assertEquals(before, server.connectionCount());
         }
     }
 
