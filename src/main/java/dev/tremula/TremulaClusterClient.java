@@ -468,6 +468,7 @@ public final class TremulaClusterClient implements TremulaOperations {
         try {
             long deadline = writeTimeout != null ? monotonicMs() + writeTimeout.toMillis() : Long.MAX_VALUE;
             int attempts = 0;
+            RuntimeException refused = null;
             while (!remaining.isEmpty()) {
                 attempts++;
                 TopologySnapshot cur = snapshot;
@@ -483,6 +484,7 @@ public final class TremulaClusterClient implements TremulaOperations {
 
                 GroupOutcome outcome = runGroups(cur, identified, curSlots, remaining, results);
                 remaining = outcome.failedIndices();
+                refused = refused == null ? outcome.refused() : refused;
                 if (outcome.temporaryError() != null) {
                     if (closed.get() || monotonicMs() > deadline) {
                         throw outcome.temporaryError();
@@ -490,13 +492,17 @@ public final class TremulaClusterClient implements TremulaOperations {
                     tryElsewhere(attempts);
                 }
             }
+            if (refused != null) {
+                throw refused;
+            }
             return results;
         } finally {
             releaseWriteIds(taken);
         }
     }
 
-    private record GroupOutcome(List<Integer> failedIndices, RuntimeException temporaryError) {
+    /** {@code refused} is what the server has answered to a request that changes plugins, and that isn't repeated. */
+    private record GroupOutcome(List<Integer> failedIndices, RuntimeException temporaryError, RuntimeException refused) {
     }
 
     private GroupOutcome runGroups(
@@ -510,6 +516,7 @@ public final class TremulaClusterClient implements TremulaOperations {
         List<Integer> failed = new ArrayList<>();
         RuntimeException temporary = null;
         RuntimeException fatal = null;
+        RuntimeException refused = null;
 
         List<List<Integer>> members = List.copyOf(groups.values());
         List<List<TremulaClient.Outcome>> outcomes = new ArrayList<>(groups.size());
@@ -525,25 +532,35 @@ public final class TremulaClusterClient implements TremulaOperations {
         }
         for (int i = 0; i < members.size(); i++) {
             List<Integer> group = members.get(i);
-            RuntimeException error = firstError(outcomes.get(i));
-            RuntimeException groupFatal = error != null && !isTemporary(error) ? error : null;
+            RuntimeException first = firstError(outcomes.get(i));
+            RuntimeException groupFatal = first != null && !isTemporary(first) ? first : null;
+            RuntimeException groupTemporary = null;
+            List<Integer> toRepeat = new ArrayList<>();
             for (int k = 0; k < group.size(); k++) {
                 int idx = group.get(k);
                 TremulaClient.Outcome outcome = outcomes.get(i).get(k);
-                boolean answered = outcome.error() == null;
-                if (error == null || answered && rollsBack(requests.get(idx))) {
-                    results.set(idx, outcome.value());
-                } else if (answered || canRepeat(requests.get(idx), outcome.error())) {
-                    // What was answered is repeated, too, so that the order within a slot stays the same.
-                    failed.add(idx);
-                } else if (groupFatal == null) {
-                    groupFatal = outcome.error();
+                RuntimeException error = outcome.error();
+                results.set(idx, outcome.value());
+                if (changesPlugins(requests.get(idx)) && !(error instanceof NotSentException)) {
+                    if (error instanceof TremulaClientException) {
+                        // That is its answer, but the others can go on.
+                        refused = refused == null ? error : refused;
+                    } else if (error != null && groupFatal == null) {
+                        groupFatal = error;
+                    }
+                    continue;
+                }
+                // What was answered is repeated, too, so that the order within a slot stays the same.
+                toRepeat.add(idx);
+                if (error != null && groupTemporary == null) {
+                    groupTemporary = error;
                 }
             }
-            if (groupFatal == null) {
-                temporary = error != null ? error : temporary;
-            } else if (fatal == null) {
-                fatal = groupFatal;
+            if (groupFatal != null) {
+                fatal = fatal == null ? groupFatal : fatal;
+            } else if (groupTemporary != null) {
+                temporary = groupTemporary;
+                failed.addAll(toRepeat);
             }
         }
 
@@ -561,7 +578,7 @@ public final class TremulaClusterClient implements TremulaOperations {
             throw fatal;
         }
         Collections.sort(failed);
-        return new GroupOutcome(failed, temporary);
+        return new GroupOutcome(failed, temporary, refused);
     }
 
     private List<TremulaClient.Outcome> runGroup(NodeInfo node, List<Integer> group, List<Request> requests) {
@@ -849,6 +866,17 @@ public final class TremulaClusterClient implements TremulaOperations {
      */
     private static boolean canRepeat(Request request, RuntimeException error) {
         return !rollsBack(request) || error instanceof NotSentException;
+    }
+
+    /**
+     * In a pipeline, these are never repeated if they may have been sent: another change of the same plugin can follow, which
+     * an earlier one must not undo.
+     */
+    private static boolean changesPlugins(Request request) {
+        return switch (request.getOp()) {
+            case "plugin.attach", "plugin.detach", "plugin.prune" -> true;
+            default -> false;
+        };
     }
 
     private static boolean rollsBack(Request request) {
