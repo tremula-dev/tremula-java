@@ -3,6 +3,7 @@ package dev.tremula;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.function.Executable;
 
 import java.io.IOException;
 import java.lang.reflect.InvocationTargetException;
@@ -269,6 +270,78 @@ class IdentityTest {
         return server.take().stream().map(request -> request.get(0)).toList();
     }
 
+    /** It is closed while its second attempt is encoded. */
+    @Test
+    void onlyWhatCertainlyWasNotSentClaimsThat() throws Exception {
+        for (String op : List.of("get", "set", "pipeline")) {
+            TremulaClusterClient closing = TremulaClusterClient.connect("127.0.0.1", server.port());
+            AtomicBoolean armed = new AtomicBoolean();
+            server.hooks.add(() -> armed.set(true));
+            server.failures.add(FakeServer.Failure.TRYAGAIN);
+            List<Object> value = onSize(() -> {
+                if (armed.get()) {
+                    closing.close();
+                }
+            });
+            Request request = Request.of(op.equals("get") ? "get" : "set", "a", value);
+            assertSentBefore(() -> {
+                if (op.equals("pipeline")) {
+                    closing.pipeline(List.of(request));
+                } else {
+                    closing.call(request);
+                }
+            });
+            assertThrows(NotSentException.class, () -> closing.call(request));
+            assertThrows(NotSentException.class, () -> closing.pipeline(List.of(request)));
+        }
+    }
+
+    @Test
+    void whatWasSentToAnotherNodeCountsToo() throws Exception {
+        try (FakeServer other = new FakeServer()) {
+            server.nodes = other.nodes = List.of(server, other);
+            TremulaClusterClient two = TremulaClusterClient.connect("127.0.0.1", server.port());
+            Request here = Request.of("get", keyOf(two, 0));
+            String there = keyOf(two, 1);
+            two.pipeline(List.of(here, Request.of("get", there)));
+            server.take();
+            List<Object> value = onSize(() -> {
+                try {
+                    while (server.requests.isEmpty()) {
+                        Thread.sleep(1);
+                    }
+                } catch (InterruptedException ex) {
+                    throw new AssertionError(ex);
+                }
+                two.close();
+            });
+            assertSentBefore(() -> two.pipeline(List.of(here, Request.of("set", there, value))));
+            assertThrows(NotSentException.class, () -> two.pipeline(List.of(here, Request.of("get", there))));
+        }
+    }
+
+    private static void assertSentBefore(Executable action) {
+        TremulaException error = assertThrows(TremulaException.class, action);
+        assertFalse(error instanceof NotSentException);
+        assertInstanceOf(NotSentException.class, error.getCause());
+    }
+
+    /** An empty list that does something when it is encoded. */
+    private static List<Object> onSize(Runnable hook) {
+        return new AbstractList<>() {
+            @Override
+            public Object get(int index) {
+                throw new IndexOutOfBoundsException();
+            }
+
+            @Override
+            public int size() {
+                hook.run();
+                return 0;
+            }
+        };
+    }
+
     @Test
     void nothingConnectsAgainAfterClose() throws Exception {
         List<Consumer<TremulaClusterClient>> all = List.of(
@@ -355,6 +428,7 @@ class IdentityTest {
         };
         TremulaException error = assertThrows(TremulaException.class, () -> client.pipeline(requests));
         assertFalse(error instanceof NotSentException);
+        assertInstanceOf(NotSentException.class, error.getCause());
         assertEquals(TremulaClient.MAX_PIPELINE_BATCH, server.take().size());
         assertThrows(NotSentException.class, () -> client.pipeline(List.of(Request.of("get", "a"))));
     }
