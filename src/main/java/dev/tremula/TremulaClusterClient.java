@@ -52,7 +52,8 @@ public final class TremulaClusterClient implements TremulaOperations {
             "set.add", "set.rem",
             "stream.add", "stream.trim", "stream.group.create", "stream.group.read", "stream.group.ack",
             "zset.add", "zset.rem", "zset.incr", "zset.pop_min", "zset.pop_max",
-            "bloom.add", "hll.add", "hll.merge", "ts.add", "bit.set", "bit.op"
+            "bloom.add", "hll.add", "hll.merge", "ts.add", "bit.set", "bit.op",
+            "call"
     );
 
     public record HostPort(String host, int port) {
@@ -190,6 +191,13 @@ public final class TremulaClusterClient implements TremulaOperations {
 
     public static Builder builder() {
         return new Builder();
+    }
+
+    /**
+     * This client on behalf of somebody who uses the application. See {@link TremulaClient#withIdentity(Object)}.
+     */
+    public IdentifiedClusterClient withIdentity(Object identity) {
+        return new IdentifiedClusterClient(this, identity);
     }
 
     public long getEpoch() {
@@ -394,7 +402,7 @@ public final class TremulaClusterClient implements TremulaOperations {
                 NodeInfo target = target(snap, request, slot, false);
                 return sendTo(target, client -> client.call(request));
             } catch (RuntimeException ex) {
-                if (!isTemporary(ex) || attempts >= READ_ATTEMPTS || closed.get()) {
+                if (!isTemporary(ex) || !canRepeat(request, ex) || attempts >= READ_ATTEMPTS || closed.get()) {
                     throw ex;
                 }
             }
@@ -476,8 +484,10 @@ public final class TremulaClusterClient implements TremulaOperations {
                 GroupOutcome outcome = runGroups(cur, identified, curSlots, remaining, results);
                 remaining = outcome.failedIndices();
                 if (outcome.temporaryError() != null) {
-                    if (closed.get() || monotonicMs() > deadline) {
-                        throw outcome.temporaryError();
+                    RuntimeException error = outcome.temporaryError();
+                    if (closed.get() || monotonicMs() > deadline
+                            || !remaining.stream().allMatch(i -> canRepeat(requests.get(i), error))) {
+                        throw error;
                     }
                     tryElsewhere(attempts);
                 }
@@ -831,6 +841,15 @@ public final class TremulaClusterClient implements TremulaOperations {
             }
         }
         return null;
+    }
+
+    /**
+     * Rolling back a plugin twice leads back to where it was, so it must not happen again if it may have happened.
+     */
+    private static boolean canRepeat(Request request, RuntimeException error) {
+        boolean rollsBack = "plugin.attach".equals(request.getOp())
+                && request.getOpts() != null && Boolean.TRUE.equals(request.getOpts().get("former"));
+        return !rollsBack || error instanceof NotSentException;
     }
 
     private static boolean isTemporary(Throwable ex) {

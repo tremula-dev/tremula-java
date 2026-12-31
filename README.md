@@ -134,6 +134,35 @@ try (TremulaClusterClient cluster = TremulaClusterClient.builder()
 }
 ```
 
+## Identities
+
+On behalf of somebody who uses the application, for clusters with gates that decide about access:
+
+```java
+IdentifiedClient ada = client.withIdentity(Map.of("user", 17));
+ada.get("orders.1"); // throws TremulaClientException with the code DENIED if that isn't for them
+```
+
+The identity can be anything that CBOR has, and only the gates know what it means. All requests of the view have it, including pipelines, batches, and subscriptions, and an `identity` option of a single request doesn't change that. A request without one is from the application itself, so `withIdentity(null)` throws. The view uses the connection of its client and can't close it. `TremulaClusterClient` has the same.
+
+## Objects and Plugins
+
+```java
+client.callMethod("sales.shoes.reserve", Map.of("quantity", 2)); // code REFUSED if the method returned an error
+client.gateCheck("orders");                                      // would the gates accept what is there already?
+```
+
+Attaching a gate, or another component, to objects on all nodes, while they are in use:
+
+```java
+String order = client.pluginPut(Files.readAllBytes(Path.of("order.wasm")));
+client.pluginAttach("orders.*", "order", PluginOptions.builder().component(order).report(true).build()); // only counts what it would refuse
+client.pluginAttach("orders.*", "order", PluginOptions.builder().report(false).build()); // throws if it would refuse what is there already
+client.pluginRollBack("orders.*", "order");
+```
+
+`pluginDetach`, `pluginList`, and `pluginPrune` do the rest. The cluster client doesn't repeat `pluginRollBack` after a lost connection, because doing it twice leads back.
+
 ## Development & Testing
 
 ```bash
