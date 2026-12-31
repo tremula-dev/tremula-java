@@ -122,14 +122,13 @@ public final class TremulaClient extends TremulaConnection implements TremulaOpe
         Objects.requireNonNull(request, "request");
         int flags = forwarded ? Frame.FLAG_FORWARDED : Frame.FLAG_NONE;
         CompletableFuture<Frame> future = new CompletableFuture<>();
+        byte[] payload = encode(request);
         int id = registerSingle(future, null);
 
         try {
-            Frame frame = new Frame(Frame.Type.REQUEST, id, request.encode(), flags);
-            writeFrames(List.of(frame));
-            Frame reply = awaitFuture(future, timeout);
-            return unwrapFrame(reply);
+            writeFrames(List.of(new Frame(Frame.Type.REQUEST, id, payload, flags)));
         } catch (RuntimeException ex) {
+            // Either nothing was written, or the connection is closed.
             stateLock.lock();
             try {
                 pending.remove(id);
@@ -138,6 +137,17 @@ public final class TremulaClient extends TremulaConnection implements TremulaOpe
             }
             throw ex;
         }
+        // From here on, the id is in use until the reply has come, even if nobody waits for it anymore.
+        return unwrapFrame(awaitFuture(future, timeout));
+    }
+
+    /** Before an id is taken and anything is written, because a value that can't be encoded must not affect other requests. */
+    private static byte[] encode(Request request) {
+        byte[] payload = request.encode();
+        if (payload.length > Frame.MAX_FRAME_BYTES) {
+            throw new ProtocolException("Frame payload of " + payload.length + " bytes exceeds limit of " + Frame.MAX_FRAME_BYTES);
+        }
+        return payload;
     }
 
     @Override
@@ -202,10 +212,9 @@ public final class TremulaClient extends TremulaConnection implements TremulaOpe
 
     /** Returns the first error, if any. */
     private RuntimeException pipelineBatch(List<Request> requests, int offset, int count, List<Outcome> outcomes) {
-        // Before any id is taken, because a value that can't be encoded would leave them in use forever.
         List<byte[]> payloads = new ArrayList<>(count);
         for (int i = 0; i < count; i++) {
-            payloads.add(requests.get(offset + i).encode());
+            payloads.add(encode(requests.get(offset + i)));
         }
         List<CompletableFuture<Frame>> futures = new ArrayList<>(count);
         int[] ids = registerBatch(count, futures);
@@ -239,6 +248,7 @@ public final class TremulaClient extends TremulaConnection implements TremulaOpe
     TremulaSubscription subscribe(Request request, int bufferSize, boolean forwarded) {
         int flags = forwarded ? Frame.FLAG_FORWARDED : Frame.FLAG_NONE;
         CompletableFuture<Frame> replyFuture = new CompletableFuture<>();
+        byte[] payload = encode(request);
         String subPath = request.getPath() != null ? request.getPath() : ".";
 
         int id;
@@ -257,12 +267,9 @@ public final class TremulaClient extends TremulaConnection implements TremulaOpe
         }
 
         try {
-            Frame frame = new Frame(Frame.Type.REQUEST, id, request.encode(), flags);
-            writeFrames(List.of(frame));
-            Object ack = unwrapFrame(awaitFuture(replyFuture, null));
-            sub.setAck(ack);
-            return sub;
+            writeFrames(List.of(new Frame(Frame.Type.REQUEST, id, payload, flags)));
         } catch (RuntimeException ex) {
+            // Either nothing was written, or the connection is closed.
             stateLock.lock();
             try {
                 pending.remove(id);
@@ -275,6 +282,46 @@ public final class TremulaClient extends TremulaConnection implements TremulaOpe
             sub.markClosed();
             throw ex;
         }
+
+        try {
+            sub.setAck(unwrapFrame(awaitFuture(replyFuture, null)));
+            return sub;
+        } catch (RuntimeException ex) {
+            sub.markClosed();
+            abandon(sub, replyFuture);
+            throw ex;
+        }
+    }
+
+    /**
+     * Ends a subscription that nobody has got. Its id stays in use until the server has replied, and until it is unsubscribed
+     * if the reply is that it has started.
+     */
+    private void abandon(TremulaSubscription sub, CompletableFuture<Frame> reply) {
+        reply.thenAccept(frame -> {
+            if (frame.getType() != Frame.Type.ERROR) {
+                unsubscribeInBackground(sub);
+                return;
+            }
+            stateLock.lock();
+            try {
+                subscriptions.remove(sub.getId(), sub);
+            } finally {
+                stateLock.unlock();
+            }
+        });
+    }
+
+    private void unsubscribeInBackground(TremulaSubscription sub) {
+        Thread thread = new Thread(() -> {
+            try {
+                unsubscribe(sub);
+            } catch (RuntimeException ignored) {
+                // The connection is closed.
+            }
+        }, "tremula-unsub-" + sub.getId());
+        thread.setDaemon(true);
+        thread.start();
     }
 
     @Override
@@ -457,14 +504,7 @@ public final class TremulaClient extends TremulaConnection implements TremulaOpe
         if (frame.isEndOfStream()) {
             sub.markClosed();
         } else if (!delivered) {
-            Thread unsubThread = new Thread(() -> {
-                try {
-                    unsubscribe(sub);
-                } catch (RuntimeException ignored) {
-                }
-            }, "tremula-unsub-" + sub.getId());
-            unsubThread.setDaemon(true);
-            unsubThread.start();
+            unsubscribeInBackground(sub);
         }
     }
 
