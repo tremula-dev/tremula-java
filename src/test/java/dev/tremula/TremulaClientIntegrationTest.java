@@ -22,7 +22,7 @@ import java.util.Set;
 import static org.junit.jupiter.api.Assertions.*;
 
 class TremulaClientIntegrationTest {
-    private static final String DEFAULT_BIN = "/Users/stephenbelanger/Code/crystal/tremula/tremula/bin/tremula";
+    private static final String DEFAULT_BIN = "../tremula/bin/tremula";
     private static Path serverBin;
     private static Process serverProcess;
     private static int serverPort;
@@ -30,7 +30,7 @@ class TremulaClientIntegrationTest {
 
     static Path resolveBinary() {
         String env = System.getenv("TREMULA_BIN");
-        return Path.of(env != null && !env.isBlank() ? env : DEFAULT_BIN);
+        return Path.of(env != null && !env.isBlank() ? env : DEFAULT_BIN).toAbsolutePath().normalize();
     }
 
     static int findFreePort() throws IOException {

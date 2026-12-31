@@ -169,7 +169,7 @@ client.pluginRollBack("orders.*", "order");
 mvn test
 ```
 
-Live integration tests automatically run against the binary at `TREMULA_BIN` (defaulting to `/Users/stephenbelanger/Code/crystal/tremula/tremula/bin/tremula`) and skip cleanly when no server binary is present.
+Live integration tests automatically run against the binary at `TREMULA_BIN` (defaulting to `../tremula/bin/tremula`) and skip cleanly when no server binary is present.
 
 ## License
 
