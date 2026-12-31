@@ -225,11 +225,14 @@ class IdentityTest {
         for (FakeServer.Failure other : List.of(none, tryAgain)) {
             server.failures.addAll(List.of(tryAgain, other));
             assertThrows(TremulaClientException.class, () -> cluster.pipeline(List.of(rollBack, set)));
-            assertEquals(List.of("plugin.attach", "set"), takeOps());
+            assertEquals(other == none ? List.of("plugin.attach", "set") : List.of("plugin.attach", "set", "set"), takeOps());
             server.failures.addAll(List.of(other, tryAgain));
             assertThrows(TremulaClientException.class, () -> cluster.pipeline(List.of(set, rollBack)));
-            assertEquals(List.of("set", "plugin.attach"), takeOps());
+            assertEquals(other == none ? List.of("set", "plugin.attach") : List.of("set", "plugin.attach", "set"), takeOps());
         }
+        server.failures.add(disconnect);
+        assertThrows(TremulaException.class, () -> cluster.pipeline(List.of(rollBack, set)));
+        assertEquals(List.of("plugin.attach"), takeOps());
 
         // It wasn't sent the first time.
         List<Request> many = new ArrayList<>(Collections.nCopies(TremulaClient.MAX_PIPELINE_BATCH, set));
@@ -237,6 +240,29 @@ class IdentityTest {
         server.failures.add(tryAgain);
         assertEquals("done", cluster.pipeline(many).get(many.size() - 1));
         assertEquals(1, takeOps().stream().filter("plugin.attach"::equals).count());
+    }
+
+    /** Otherwise, an earlier change could undo a later one. */
+    @Test
+    void aPipelineRepeatsNoChangeOfPlugins() {
+        FakeServer.Failure none = FakeServer.Failure.NONE;
+        FakeServer.Failure tryAgain = FakeServer.Failure.TRYAGAIN;
+        Request rollBack = Request.of("plugin.attach", null, null, Map.of("former", true));
+        Request set = Request.of("set", "a", 1L);
+        for (String op : List.of("plugin.attach", "plugin.detach", "plugin.prune")) {
+            Request change = Request.of(op);
+            server.failures.addAll(List.of(tryAgain, none, tryAgain));
+            assertThrows(TremulaClientException.class, () -> cluster.pipeline(List.of(change, rollBack, set)));
+            assertEquals(List.of(op, "plugin.attach", "set", "set"), takeOps());
+
+            server.failures.addAll(List.of(none, none, tryAgain));
+            cluster.pipeline(List.of(change, rollBack, set));
+            assertEquals(List.of(op, "plugin.attach", "set", "set"), takeOps());
+
+            server.failures.add(FakeServer.Failure.DISCONNECT);
+            assertThrows(TremulaException.class, () -> cluster.pipeline(List.of(change, set)));
+            assertEquals(List.of(op), takeOps());
+        }
     }
 
     private List<Object> takeOps() {
