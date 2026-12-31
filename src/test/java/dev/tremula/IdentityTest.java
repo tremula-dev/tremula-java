@@ -266,6 +266,31 @@ class IdentityTest {
         }
     }
 
+    @Test
+    void thePluginRequestsOfAPipelineGoToOneNodeInTheirOrder() throws Exception {
+        try (FakeServer other = new FakeServer()) {
+            server.nodes = other.nodes = List.of(server, other);
+            try (TremulaClusterClient two = TremulaClusterClient.connect("127.0.0.1", server.port())) {
+                List<Request> requests = new ArrayList<>();
+                List<Object> values = new ArrayList<>();
+                for (int i = 0; i < 20; i++) {
+                    String op = List.of("plugin.put", "plugin.attach", "plugin.detach", "plugin.list", "plugin.prune").get(i % 5);
+                    requests.add(Request.of(op, null, (long) i));
+                    requests.add(Request.of("get", keyOf(two, i % 2)));
+                    values.add((long) i);
+                }
+                two.pipeline(requests);
+                List<List<Object>> all = new ArrayList<>();
+                for (FakeServer node : server.nodes) {
+                    List<List<Object>> sent = node.take().stream().filter(request -> request.get(0).toString().startsWith("plugin.")).toList();
+                    assertTrue(sent.isEmpty() || sent.size() == 20);
+                    all.addAll(sent);
+                }
+                assertEquals(values, all.stream().map(request -> request.get(2)).toList());
+            }
+        }
+    }
+
     private List<Object> takeOps() {
         return server.take().stream().map(request -> request.get(0)).toList();
     }
