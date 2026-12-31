@@ -166,11 +166,16 @@ public final class TremulaClient extends TremulaConnection implements TremulaOpe
     }
 
     private void pipelineBatch(List<Request> requests, int offset, int count, List<Object> results) {
+        // Before any id is taken, because a value that can't be encoded would leave them in use forever.
+        List<byte[]> payloads = new ArrayList<>(count);
+        for (int i = 0; i < count; i++) {
+            payloads.add(requests.get(offset + i).encode());
+        }
         List<CompletableFuture<Frame>> futures = new ArrayList<>(count);
         int[] ids = registerBatch(count, futures);
         List<Frame> frames = new ArrayList<>(count);
         for (int i = 0; i < count; i++) {
-            frames.add(new Frame(Frame.Type.REQUEST, ids[i], requests.get(offset + i).encode(), Frame.FLAG_NONE));
+            frames.add(new Frame(Frame.Type.REQUEST, ids[i], payloads.get(i), Frame.FLAG_NONE));
         }
         try {
             writeFrames(frames);
