@@ -652,13 +652,20 @@ public final class TremulaClusterClient implements TremulaOperations {
 
         Map<Integer, NodeInfo> pinnedTargets = new HashMap<>();
         NodeInfo pinnedNullTarget = null;
+        NodeInfo pluginTarget = null;
         Map<NodeInfo, List<Integer>> groups = new LinkedHashMap<>();
 
         for (int idx : indices) {
             Integer slot = slots.get(idx);
             Request req = requests.get(idx);
             NodeInfo node;
-            if (slot != null && writtenSlots.contains(slot)) {
+            if (req.getOp().startsWith("plugin.")) {
+                // One can depend on another, so that they have to be done in their order.
+                if (pluginTarget == null) {
+                    pluginTarget = target(snap, req, slot, false);
+                }
+                node = pluginTarget;
+            } else if (slot != null && writtenSlots.contains(slot)) {
                 node = pinnedTargets.computeIfAbsent(slot, s -> target(snap, req, s, true));
             } else if (slot == null && hasNullSlotWrite) {
                 if (pinnedNullTarget == null) {
