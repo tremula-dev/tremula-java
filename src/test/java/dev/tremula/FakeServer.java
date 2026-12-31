@@ -20,7 +20,9 @@ import java.util.concurrent.CopyOnWriteArrayList;
  */
 final class FakeServer implements AutoCloseable {
     enum Failure {
-        NONE, TRYAGAIN, DISCONNECT
+        NONE, TRYAGAIN, DISCONNECT,
+        /** The reply comes just before the next one. */
+        LATE
     }
 
     final List<List<Object>> requests = new CopyOnWriteArrayList<>();
@@ -63,6 +65,7 @@ final class FakeServer implements AutoCloseable {
     private void serve(Socket connection) throws IOException {
         InputStream in = new BufferedInputStream(connection.getInputStream());
         OutputStream out = connection.getOutputStream();
+        List<Frame> late = new ArrayList<>();
         while (true) {
             Frame frame = Frame.readFrom(in);
             List<Object> request = (List<Object>) Cbor.decode(frame.getPayload());
@@ -85,7 +88,15 @@ final class FakeServer implements AutoCloseable {
             Frame reply = failure == Failure.TRYAGAIN
                     ? new Frame(Frame.Type.ERROR, frame.getId(), Cbor.encodeError(new TremulaClientException("TRYAGAIN", "later")))
                     : new Frame(Frame.Type.RESPONSE, frame.getId(), Cbor.encode(isOurs ? topology() : answer(request)));
-            reply.writeTo(out);
+            if (failure == Failure.LATE) {
+                late.add(reply);
+                continue;
+            }
+            late.add(reply);
+            for (Frame next : late) {
+                next.writeTo(out);
+            }
+            late.clear();
             out.flush();
         }
     }
