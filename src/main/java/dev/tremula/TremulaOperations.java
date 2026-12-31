@@ -6,6 +6,7 @@ import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 
 /**
@@ -160,11 +161,24 @@ public interface TremulaOperations extends AutoCloseable {
     // --- Tree ---
 
     default Object get(String path) {
-        return get(path, null);
+        return get(path, (String) null);
     }
 
     default Object get(String path, String consistency) {
         return call(Request.of("get", path, null, consistencyOpts(consistency)));
+    }
+
+    default <T> T get(String path, Class<T> type) {
+        return get(path, type, null);
+    }
+
+    default <T> T get(String path, Class<T> type, String consistency) {
+        Objects.requireNonNull(type, "type");
+        Object raw = get(path, consistency);
+        if (raw == null) {
+            return null;
+        }
+        return TremulaMapper.fromValue(raw, type);
     }
 
     default Object get(byte[] planBytes, List<?> params) {
@@ -197,12 +211,28 @@ public interface TremulaOperations extends AutoCloseable {
         return asBool(call("set", planBytes, value, opts != null ? opts.toMap() : null, params));
     }
 
+    default boolean setObject(String path, Object obj) {
+        return setObject(path, obj, null);
+    }
+
+    default boolean setObject(String path, Object obj, SetOptions options) {
+        return set(path, TremulaMapper.toValue(obj), options);
+    }
+
     default boolean merge(String path, Object value) {
         return merge(path, value, null);
     }
 
     default boolean merge(String path, Object value, SetOptions opts) {
         return asBool(call(Request.of("merge", path, value, opts != null ? opts.toMap() : null)));
+    }
+
+    default boolean mergeObject(String path, Object obj) {
+        return mergeObject(path, obj, null);
+    }
+
+    default boolean mergeObject(String path, Object obj, SetOptions options) {
+        return merge(path, TremulaMapper.toValue(obj), options);
     }
 
     default long del(String path) {

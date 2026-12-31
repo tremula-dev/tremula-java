@@ -3,20 +3,41 @@ package dev.tremula;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.MethodOrderer;
+import org.junit.jupiter.api.Order;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.TestMethodOrder;
 
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Optional;
+import java.util.Set;
 import java.util.stream.Stream;
 
 import static org.junit.jupiter.api.Assertions.*;
 
+@TestMethodOrder(MethodOrderer.OrderAnnotation.class)
 class TremulaClusterClientIntegrationTest {
+
+    record CartItem(String sku, int qty, double price) {
+    }
+
+    record Session(
+            @TremulaField("user_id") String userId,
+            int views,
+            List<CartItem> items,
+            Set<String> tags,
+            Optional<String> coupon,
+            Instant createdAt
+    ) {
+    }
     private static Path serverBin;
     private static Path storeDir;
     private static final List<Process> nodes = new ArrayList<>();
@@ -95,6 +116,36 @@ class TremulaClusterClientIntegrationTest {
     }
 
     @Test
+    @Order(1)
+    void objectMappingAcrossClusterWithSurgicalIncr() {
+        Instant created = Instant.parse("2026-06-15T09:30:00Z");
+        Session session = new Session(
+                "alice",
+                0,
+                List.of(new CartItem("SKU-A", 2, 19.50), new CartItem("SKU-B", 1, 9.99)),
+                new LinkedHashSet<>(List.of("vip", "cluster")),
+                Optional.of("CLUSTER5"),
+                created
+        );
+
+        assertTrue(cluster.setObject("sessions.s1", session,
+                SetOptions.builder().consistency("durable").build()));
+        assertEquals(1L, cluster.incr("sessions.s1.views"));
+
+        Session hydrated = cluster.get("sessions.s1", Session.class, "eventual");
+        assertNotNull(hydrated);
+        assertEquals("alice", hydrated.userId());
+        assertEquals(1, hydrated.views());
+        assertEquals(List.of(new CartItem("SKU-A", 2, 19.50), new CartItem("SKU-B", 1, 9.99)), hydrated.items());
+        assertEquals(Set.of("vip", "cluster"), hydrated.tags());
+        assertEquals(Optional.of("CLUSTER5"), hydrated.coupon());
+        assertEquals(created, hydrated.createdAt());
+
+        assertNull(cluster.get("sessions.missing", Session.class, "eventual"));
+    }
+
+    @Test
+    @Order(2)
     void topologyRoutingConsistencyPipelineAndFailover() {
         // 1. Topology discovery & shard-depth rules
         assertTrue(cluster.getEpoch() > 0L);

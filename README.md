@@ -5,6 +5,7 @@ Official Java 17+ client library for [Tremula](https://tremula.dev) with **zero 
 ## Features
 
 - **Zero runtime dependencies** — built strictly on the Java 17 standard library (`java.net.Socket`, `javax.net.ssl.*`, `java.nio.channels.SocketChannel`, `java.time.Instant`, `java.util.concurrent.*`).
+- **Idiomatic Java 17+ Object Mapping (`TremulaMapper`, `@TremulaField`)** — zero-dependency reflection mapping for Java `record`s, POJOs/JavaBeans, enums, `Optional<T>`, `Instant`, `byte[]`, `List<T>`, `Set<T>` (CBOR Tag 258), and `Map<String, T>` across both standalone and cluster clients.
 - **Restricted RFC 8949 CBOR codec** — supports `null`, `Boolean`, 64-bit integers (`Long`), IEEE 754 floats (`Double`, decoding half/single/double), `byte[]`, UTF-8 `String`, `List`, `Map<String, ?>`, `Set` (Tag 258), and `Instant` (Tag 0 RFC 3339 UTC + Tag 1 epoch decode).
 - **Multiplexed binary client (`TremulaClient`)** — thread-safe single-connection multiplexing over TCP (`TCP_NODELAY`), TLS (custom `SSLContext` + SNI), and Unix domain sockets (`StandardProtocolFamily.UNIX`).
 - **Live push subscriptions (`TremulaSubscription`)** — `BlockingQueue`-backed `AutoCloseable` streams for `watch`, `streamFollow`, and `liveQuery`.
@@ -63,6 +64,49 @@ try (TremulaClient client = TremulaClient.builder()
     }
 }
 ```
+
+## Object Mapping
+
+Store and hydrate Java 17 `record`s or POJOs directly on both `TremulaClient` and `TremulaClusterClient` with zero external dependencies, while still mutating individual nested fields atomically on the server:
+
+```java
+import dev.tremula.SetOptions;
+import dev.tremula.TremulaField;
+
+import java.time.Instant;
+import java.util.List;
+import java.util.Optional;
+import java.util.Set;
+
+record CartItem(String sku, int qty, double price) {}
+
+record Session(
+        @TremulaField("user_id") String userId,
+        int views,
+        List<CartItem> items,
+        Set<String> tags,
+        Optional<String> coupon,
+        Instant createdAt,
+        @TremulaField(ignore = true) String localOnly
+) {}
+
+// Store a record (Set<String> is encoded with CBOR Tag 258, Instant with Tag 0)
+client.setObject("sessions.s1", new Session(
+        "ada", 0, List.of(new CartItem("KB-1", 1, 149.99)),
+        Set.of("vip"), Optional.empty(), Instant.now(), "not-stored"),
+        SetOptions.builder().ttlMs(60_000).build());
+
+// Atomically mutate a nested field in place on the server
+client.incr("sessions.s1.views");
+
+// Partially merge fields without overwriting the rest of the document
+client.mergeObject("sessions.s1", java.util.Map.of("coupon", "WELCOME10"));
+
+// Hydrate back into a strongly-typed record (returns null if path is missing)
+Session session = client.get("sessions.s1", Session.class);
+```
+
+`@TremulaField("wire_name")` renames record components or POJO fields/getters/setters on the wire, and `@TremulaField(ignore = true)` excludes them from both serialization and deserialization. For generic top-level containers, use `TremulaMapper.fromValue(raw, genericType)` directly.
 
 ## Cluster Usage
 

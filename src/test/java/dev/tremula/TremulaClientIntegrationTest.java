@@ -13,8 +13,10 @@ import java.nio.file.Path;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -464,6 +466,73 @@ class TremulaClientIntegrationTest {
             assertEquals("update", update.get("event"));
             assertEquals(List.of("B"), update.get("value"));
         }
+    }
+
+    enum SessionRole {
+        ADMIN,
+        USER
+    }
+
+    record CartItem(String sku, int qty, double price) {
+    }
+
+    record Session(
+            @TremulaField("user_id") String userId,
+            int views,
+            SessionRole role,
+            List<CartItem> items,
+            Set<String> tags,
+            Optional<String> coupon,
+            Instant createdAt,
+            byte[] token,
+            @TremulaField(ignore = true) String localOnly
+    ) {
+    }
+
+    record SessionPatch(@TremulaField("user_id") String userId, Optional<String> coupon) {
+    }
+
+    @Test
+    void objectMappingSetMergeSurgicalIncrAndTypedGet() {
+        Instant created = Instant.parse("2026-06-15T08:00:00Z");
+        byte[] token = new byte[]{0x0a, 0x0b, 0x0c};
+        Session initial = new Session(
+                "ada",
+                0,
+                SessionRole.ADMIN,
+                List.of(new CartItem("KB-1", 1, 149.99), new CartItem("MS-2", 2, 49.50)),
+                new LinkedHashSet<>(List.of("pro", "early-access")),
+                Optional.empty(),
+                created,
+                token,
+                "transient-secret"
+        );
+
+        assertTrue(client.setObject("sessions.s1", initial, SetOptions.builder().ttlMs(60_000L).build()));
+        assertEquals(1L, client.incr("sessions.s1.views"));
+
+        Session hydrated = client.get("sessions.s1", Session.class);
+        assertNotNull(hydrated);
+        assertEquals("ada", hydrated.userId());
+        assertEquals(1, hydrated.views());
+        assertEquals(SessionRole.ADMIN, hydrated.role());
+        assertEquals(List.of(new CartItem("KB-1", 1, 149.99), new CartItem("MS-2", 2, 49.50)), hydrated.items());
+        assertEquals(Set.of("pro", "early-access"), hydrated.tags());
+        assertEquals(Optional.empty(), hydrated.coupon());
+        assertEquals(created, hydrated.createdAt());
+        assertArrayEquals(token, hydrated.token());
+        assertNull(hydrated.localOnly());
+
+        // mergeObject updates fields without clobbering views or nested items
+        assertTrue(client.mergeObject("sessions.s1", new SessionPatch("ada", Optional.of("WELCOME10"))));
+        Session afterMerge = client.get("sessions.s1", Session.class);
+        assertNotNull(afterMerge);
+        assertEquals(1, afterMerge.views());
+        assertEquals(Optional.of("WELCOME10"), afterMerge.coupon());
+        assertEquals(2, afterMerge.items().size());
+
+        // Missing path returns null
+        assertNull(client.get("sessions.does_not_exist", Session.class));
     }
 
     @Test
