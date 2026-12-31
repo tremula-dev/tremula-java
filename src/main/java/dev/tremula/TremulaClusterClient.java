@@ -484,10 +484,8 @@ public final class TremulaClusterClient implements TremulaOperations {
                 GroupOutcome outcome = runGroups(cur, identified, curSlots, remaining, results);
                 remaining = outcome.failedIndices();
                 if (outcome.temporaryError() != null) {
-                    RuntimeException error = outcome.temporaryError();
-                    if (closed.get() || monotonicMs() > deadline
-                            || !remaining.stream().allMatch(i -> canRepeat(requests.get(i), error))) {
-                        throw error;
+                    if (closed.get() || monotonicMs() > deadline) {
+                        throw outcome.temporaryError();
                     }
                     tryElsewhere(attempts);
                 }
@@ -527,7 +525,7 @@ public final class TremulaClusterClient implements TremulaOperations {
                     results.set(group.get(i), res.get(i));
                 }
             } catch (RuntimeException ex) {
-                if (isTemporary(ex)) {
+                if (canRepeatAll(batch, ex)) {
                     temporary = ex;
                     failed.addAll(group);
                 } else {
@@ -561,7 +559,7 @@ public final class TremulaClusterClient implements TremulaOperations {
                     for (int i = 0; i < gr.group().size(); i++) {
                         results.set(gr.group().get(i), gr.values().get(i));
                     }
-                } else if (isTemporary(gr.error())) {
+                } else if (canRepeatAll(gr.group().stream().map(requests::get).toList(), gr.error())) {
                     temporary = gr.error();
                     failed.addAll(gr.group());
                 } else if (fatal == null) {
@@ -844,7 +842,15 @@ public final class TremulaClusterClient implements TremulaOperations {
     }
 
     /**
-     * Rolling back a plugin twice leads back to where it was, so it must not happen again if it may have happened.
+     * Whether requests that were sent together can be repeated after their own error, not that of other requests.
+     */
+    private static boolean canRepeatAll(List<Request> requests, RuntimeException error) {
+        return isTemporary(error) && requests.stream().allMatch(request -> canRepeat(request, error));
+    }
+
+    /**
+     * Rolling back a plugin twice leads back to where it was, so it must not be sent again if it may have been sent. After
+     * {@code TRYAGAIN}, it isn't known either whether it has happened.
      */
     private static boolean canRepeat(Request request, RuntimeException error) {
         boolean rollsBack = "plugin.attach".equals(request.getOp())

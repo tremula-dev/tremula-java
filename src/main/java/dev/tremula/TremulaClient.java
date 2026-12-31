@@ -159,7 +159,15 @@ public final class TremulaClient extends TremulaConnection implements TremulaOpe
         int offset = 0;
         while (offset < requests.size()) {
             int count = Math.min(MAX_PIPELINE_BATCH, requests.size() - offset);
-            pipelineBatch(requests, offset, count, results);
+            try {
+                pipelineBatch(requests, offset, count, results);
+            } catch (NotSentException ex) {
+                if (offset == 0) {
+                    throw ex;
+                }
+                // The requests before these were sent.
+                throw new TremulaException("Pipeline was interrupted: " + ex.getMessage(), new IOException(ex.getMessage(), ex));
+            }
             offset += count;
         }
         return results;

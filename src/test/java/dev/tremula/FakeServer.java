@@ -8,6 +8,7 @@ import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Queue;
@@ -25,6 +26,8 @@ final class FakeServer implements AutoCloseable {
     final List<List<Object>> requests = new CopyOnWriteArrayList<>();
     /** What happens to the next requests, except those for the topology. */
     final Queue<Failure> failures = new ConcurrentLinkedQueue<>();
+    /** All nodes of the cluster, which have every other slot. */
+    volatile List<FakeServer> nodes = List.of(this);
     private final ServerSocket socket;
     private final List<Socket> connections = new CopyOnWriteArrayList<>();
 
@@ -84,10 +87,14 @@ final class FakeServer implements AutoCloseable {
     private Map<String, Object> topology() {
         List<Object> slots = new ArrayList<>();
         for (int i = 0; i < 16; i++) {
-            slots.add(Map.of("primary", "n1", "in_sync", List.of()));
+            slots.add(Map.of("primary", "n" + i % nodes.size(), "in_sync", List.of()));
+        }
+        Map<String, Object> infos = new HashMap<>();
+        for (int i = 0; i < nodes.size(); i++) {
+            infos.put("n" + i, Map.of("name", "n" + i, "host", "127.0.0.1", "port", (long) nodes.get(i).port()));
         }
         return Map.of("epoch", 1L, "slot_count", 16L, "default_depth", 1L, "rules", Map.of(), "slots", slots,
-                "nodes", Map.of("n1", Map.of("name", "n1", "host", "127.0.0.1", "port", (long) port())));
+                "nodes", infos);
     }
 
     private interface Work {
@@ -106,11 +113,15 @@ final class FakeServer implements AutoCloseable {
         thread.start();
     }
 
-    @Override
-    public void close() throws IOException {
-        socket.close();
+    void disconnect() throws IOException {
         for (Socket connection : connections) {
             connection.close();
         }
+    }
+
+    @Override
+    public void close() throws IOException {
+        socket.close();
+        disconnect();
     }
 }
