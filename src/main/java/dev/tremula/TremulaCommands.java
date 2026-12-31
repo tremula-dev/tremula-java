@@ -1088,8 +1088,8 @@ public interface TremulaCommands {
     }
 
     /**
-     * Attaches a component to the objects at {@code pattern}, or replaces the one with the same pattern and name. Without a
-     * component in the options, everything that isn't given stays as it is.
+     * Attaches a component to the objects at {@code pattern}, or replaces the one with the same pattern and name.
+     * Everything that isn't given stays as it is, also with a new component.
      *
      * <p>Returns once all nodes use it, which can take more than 30 seconds. If it validates changes, everything that is
      * there already is checked first. See {@code guides/GATES.md} of the server for what the result has.
