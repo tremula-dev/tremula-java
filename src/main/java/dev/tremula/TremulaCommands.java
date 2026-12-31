@@ -813,6 +813,10 @@ public interface TremulaCommands {
         return bloomAdd(path, List.of(item), null, null);
     }
 
+    default long bloomAdd(String path, Collection<?> items) {
+        return bloomAdd(path, items, null, null);
+    }
+
     default long bloomAdd(String path, Collection<?> items, Long capacity, Double errorRate) {
         return bloomAdd(path, items, capacity, errorRate, null);
     }
