@@ -1,0 +1,103 @@
+# tremula-java
+
+Official Java 17+ client library for [Tremula](https://tremula.dev) with **zero runtime dependencies**.
+
+## Features
+
+- **Zero runtime dependencies** — built strictly on the Java 17 standard library (`java.net.Socket`, `javax.net.ssl.*`, `java.nio.channels.SocketChannel`, `java.time.Instant`, `java.util.concurrent.*`).
+- **Restricted RFC 8949 CBOR codec** — supports `null`, `Boolean`, 64-bit integers (`Long`), IEEE 754 floats (`Double`, decoding half/single/double), `byte[]`, UTF-8 `String`, `List`, `Map<String, ?>`, `Set` (Tag 258), and `Instant` (Tag 0 RFC 3339 UTC + Tag 1 epoch decode).
+- **Multiplexed binary client (`TremulaClient`)** — thread-safe single-connection multiplexing over TCP (`TCP_NODELAY`), TLS (custom `SSLContext` + SNI), and Unix domain sockets (`StandardProtocolFamily.UNIX`).
+- **Live push subscriptions (`TremulaSubscription`)** — `BlockingQueue`-backed `AutoCloseable` streams for `watch`, `streamFollow`, and `liveQuery`.
+- **Topology-aware cluster client (`TremulaClusterClient`)** — automatic `cluster.topology` discovery and hedged refresh, FNV-1a 64-bit slot routing, 1,500 ms read-your-writes stickiness, per-slot `write_id` idempotent retries across `TRYAGAIN` and node failures, and parallel multi-slot `pipeline`.
+
+## Installation
+
+Add `tremula-client` to your `pom.xml`:
+
+```xml
+<dependency>
+    <groupId>dev.tremula</groupId>
+    <artifactId>tremula-client</artifactId>
+    <version>0.1.0</version>
+</dependency>
+```
+
+## Quick Start (Standalone)
+
+```java
+import dev.tremula.Request;
+import dev.tremula.SetOptions;
+import dev.tremula.TremulaClient;
+import dev.tremula.TremulaSubscription;
+
+import java.time.Duration;
+import java.util.List;
+import java.util.Map;
+
+try (TremulaClient client = TremulaClient.builder()
+        .host("127.0.0.1")
+        .port(7420)
+        // .token("my-secret-token")
+        // .tls(true)
+        .build()) {
+
+    client.set("sessions.s1.user", Map.of("name", "Ada", "role", "admin"),
+            SetOptions.builder().ttlMs(60_000).build());
+
+    Object name = client.get("sessions.s1.user.name"); // "Ada"
+
+    // Pipelined requests (coalesced write, ordered responses)
+    List<Object> results = client.pipeline(List.of(
+            Request.of("incr", "stats.visits"),
+            Request.of("get", "sessions.s1.user.role")
+    ));
+
+    // Prepared path handle ("PH")
+    byte[] handle = client.preparePath("sessions.s1.user.name");
+    Object fastRead = client.get(handle, null);
+
+    // Live watch subscription
+    try (TremulaSubscription sub = client.watch("sessions.s1")) {
+        client.set("sessions.s1.active", true);
+        Object event = sub.receive(Duration.ofSeconds(2));
+    }
+}
+```
+
+## Cluster Usage
+
+```java
+import dev.tremula.SetOptions;
+import dev.tremula.TremulaClusterClient;
+
+import java.time.Duration;
+
+try (TremulaClusterClient cluster = TremulaClusterClient.builder()
+        .addSeed("127.0.0.1", 7420)
+        .addSeed("127.0.0.1", 7421)
+        .addSeed("127.0.0.1", 7422)
+        // .token("my-secret-token")
+        // .tls(true)
+        .writeTimeout(Duration.ofSeconds(15))
+        .build()) {
+
+    // Automatically routed to the slot primary with per-slot write_id idempotency
+    cluster.set("sessions.s1.user", "alice",
+            SetOptions.builder().consistency("durable").build());
+
+    // Read-your-writes stickiness routes reads of the same slot to primary for 1,500 ms
+    Object user = cluster.get("sessions.s1.user", "eventual");
+}
+```
+
+## Development & Testing
+
+```bash
+mvn test
+```
+
+Live integration tests automatically run against the binary at `TREMULA_BIN` (defaulting to `/Users/stephenbelanger/Code/crystal/tremula/tremula/bin/tremula`) and skip cleanly when no server binary is present.
+
+## License
+
+MIT — see [LICENSE](LICENSE).
