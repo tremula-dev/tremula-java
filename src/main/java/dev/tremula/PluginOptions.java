@@ -71,7 +71,7 @@ public final class PluginOptions {
         }
 
         /**
-         * The hash of the settings from {@link TremulaCommands#pluginPut(byte[])}.
+         * The hash of the settings from {@link TremulaCommands#pluginPut(byte[])}. An empty text removes them.
          */
         public Builder settings(String settings) {
             this.settings = settings;
