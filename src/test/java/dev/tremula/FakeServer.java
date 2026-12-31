@@ -16,11 +16,11 @@ import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CopyOnWriteArrayList;
 
 /**
- * Accepts every request, replies with null, and remembers what was on the wire. It is a cluster of one node, too.
+ * Accepts every request, replies with null (or its value to plugin.attach), and remembers what was on the wire. It is a cluster of one node, too.
  */
 final class FakeServer implements AutoCloseable {
     enum Failure {
-        TRYAGAIN, DISCONNECT
+        NONE, TRYAGAIN, DISCONNECT
     }
 
     final List<List<Object>> requests = new CopyOnWriteArrayList<>();
@@ -28,6 +28,8 @@ final class FakeServer implements AutoCloseable {
     final Queue<Failure> failures = new ConcurrentLinkedQueue<>();
     /** All nodes of the cluster, which have every other slot. */
     volatile List<FakeServer> nodes = List.of(this);
+    /** Runs before the next reply. */
+    final Queue<Runnable> hooks = new ConcurrentLinkedQueue<>();
     private final ServerSocket socket;
     private final List<Socket> connections = new CopyOnWriteArrayList<>();
 
@@ -69,6 +71,10 @@ final class FakeServer implements AutoCloseable {
                 requests.add(request);
             }
             Failure failure = isOurs ? null : failures.poll();
+            Runnable hook = isOurs ? null : hooks.poll();
+            if (hook != null) {
+                hook.run();
+            }
             if (failure == Failure.DISCONNECT) {
                 connection.close();
                 return;
@@ -78,10 +84,18 @@ final class FakeServer implements AutoCloseable {
             }
             Frame reply = failure == Failure.TRYAGAIN
                     ? new Frame(Frame.Type.ERROR, frame.getId(), Cbor.encodeError(new TremulaClientException("TRYAGAIN", "later")))
-                    : new Frame(Frame.Type.RESPONSE, frame.getId(), Cbor.encode(isOurs ? topology() : null));
+                    : new Frame(Frame.Type.RESPONSE, frame.getId(), Cbor.encode(isOurs ? topology() : answer(request)));
             reply.writeTo(out);
             out.flush();
         }
+    }
+
+    int connectionCount() {
+        return connections.size();
+    }
+
+    private static Object answer(List<Object> request) {
+        return request.get(0).equals("plugin.attach") && request.size() > 2 ? request.get(2) : null;
     }
 
     private Map<String, Object> topology() {

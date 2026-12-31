@@ -511,60 +511,39 @@ public final class TremulaClusterClient implements TremulaOperations {
         RuntimeException temporary = null;
         RuntimeException fatal = null;
 
+        List<List<Integer>> members = List.copyOf(groups.values());
+        List<List<TremulaClient.Outcome>> outcomes = new ArrayList<>(groups.size());
         if (groups.size() == 1) {
-            Map.Entry<NodeInfo, List<Integer>> single = groups.entrySet().iterator().next();
-            NodeInfo node = single.getKey();
-            List<Integer> group = single.getValue();
-            List<Request> batch = new ArrayList<>(group.size());
-            for (int idx : group) {
-                batch.add(requests.get(idx));
-            }
-            try {
-                List<Object> res = sendTo(node, client -> client.pipeline(batch));
-                for (int i = 0; i < group.size(); i++) {
-                    results.set(group.get(i), res.get(i));
-                }
-            } catch (RuntimeException ex) {
-                if (canRepeatAll(batch, ex)) {
-                    temporary = ex;
-                    failed.addAll(group);
-                } else {
-                    fatal = ex;
-                }
-            }
+            outcomes.add(runGroup(groups.keySet().iterator().next(), members.get(0), requests));
         } else {
-            record GroupResult(List<Integer> group, List<Object> values, RuntimeException error) {
+            List<CompletableFuture<List<TremulaClient.Outcome>>> futures = new ArrayList<>(groups.size());
+            groups.forEach((node, group) ->
+                    futures.add(CompletableFuture.supplyAsync(() -> runGroup(node, group, requests), executor)));
+            for (CompletableFuture<List<TremulaClient.Outcome>> future : futures) {
+                outcomes.add(future.join());
             }
-            List<CompletableFuture<GroupResult>> futures = new ArrayList<>(groups.size());
-            for (Map.Entry<NodeInfo, List<Integer>> entry : groups.entrySet()) {
-                NodeInfo node = entry.getKey();
-                List<Integer> group = entry.getValue();
-                List<Request> batch = new ArrayList<>(group.size());
-                for (int idx : group) {
-                    batch.add(requests.get(idx));
+        }
+        for (int i = 0; i < members.size(); i++) {
+            List<Integer> group = members.get(i);
+            RuntimeException error = firstError(outcomes.get(i));
+            RuntimeException groupFatal = error != null && !isTemporary(error) ? error : null;
+            for (int k = 0; k < group.size(); k++) {
+                int idx = group.get(k);
+                TremulaClient.Outcome outcome = outcomes.get(i).get(k);
+                boolean answered = outcome.error() == null;
+                if (error == null || answered && rollsBack(requests.get(idx))) {
+                    results.set(idx, outcome.value());
+                } else if (answered || canRepeat(requests.get(idx), outcome.error())) {
+                    // What was answered is repeated, too, so that the order within a slot stays the same.
+                    failed.add(idx);
+                } else if (groupFatal == null) {
+                    groupFatal = outcome.error();
                 }
-                CompletableFuture<GroupResult> f = CompletableFuture.supplyAsync(() -> {
-                    try {
-                        List<Object> res = sendTo(node, client -> client.pipeline(batch));
-                        return new GroupResult(group, res, null);
-                    } catch (RuntimeException ex) {
-                        return new GroupResult(group, null, ex);
-                    }
-                }, executor);
-                futures.add(f);
             }
-            for (CompletableFuture<GroupResult> f : futures) {
-                GroupResult gr = f.join();
-                if (gr.error() == null) {
-                    for (int i = 0; i < gr.group().size(); i++) {
-                        results.set(gr.group().get(i), gr.values().get(i));
-                    }
-                } else if (canRepeatAll(gr.group().stream().map(requests::get).toList(), gr.error())) {
-                    temporary = gr.error();
-                    failed.addAll(gr.group());
-                } else if (fatal == null) {
-                    fatal = gr.error();
-                }
+            if (groupFatal == null) {
+                temporary = error != null ? error : temporary;
+            } else if (fatal == null) {
+                fatal = groupFatal;
             }
         }
 
@@ -583,6 +562,29 @@ public final class TremulaClusterClient implements TremulaOperations {
         }
         Collections.sort(failed);
         return new GroupOutcome(failed, temporary);
+    }
+
+    private List<TremulaClient.Outcome> runGroup(NodeInfo node, List<Integer> group, List<Request> requests) {
+        List<Request> batch = group.stream().map(requests::get).toList();
+        try {
+            List<TremulaClient.Outcome> outcomes = sendTo(node, client -> client.pipelineOutcomes(batch));
+            RuntimeException error = firstError(outcomes);
+            if (error != null && isTransportFailure(error)) {
+                failedNodes.put(node.id(), monotonicMs());
+            }
+            return outcomes;
+        } catch (RuntimeException ex) {
+            return Collections.nCopies(batch.size(), new TremulaClient.Outcome(null, ex));
+        }
+    }
+
+    private static RuntimeException firstError(List<TremulaClient.Outcome> outcomes) {
+        for (TremulaClient.Outcome outcome : outcomes) {
+            if (outcome.error() != null) {
+                return outcome.error();
+            }
+        }
+        return null;
     }
 
     private Map<NodeInfo, List<Integer>> groupByTarget(
@@ -646,7 +648,7 @@ public final class TremulaClusterClient implements TremulaOperations {
     }
 
     private void ensureWatcher() {
-        if (watching.compareAndSet(false, true)) {
+        if (!closed.get() && watching.compareAndSet(false, true)) {
             executor.execute(this::watchOutstanding);
         }
     }
@@ -842,20 +844,16 @@ public final class TremulaClusterClient implements TremulaOperations {
     }
 
     /**
-     * Whether requests that were sent together can be repeated after their own error, not that of other requests.
-     */
-    private static boolean canRepeatAll(List<Request> requests, RuntimeException error) {
-        return isTemporary(error) && requests.stream().allMatch(request -> canRepeat(request, error));
-    }
-
-    /**
      * Rolling back a plugin twice leads back to where it was, so it must not be sent again if it may have been sent. After
      * {@code TRYAGAIN}, it isn't known either whether it has happened.
      */
     private static boolean canRepeat(Request request, RuntimeException error) {
-        boolean rollsBack = "plugin.attach".equals(request.getOp())
+        return !rollsBack(request) || error instanceof NotSentException;
+    }
+
+    private static boolean rollsBack(Request request) {
+        return "plugin.attach".equals(request.getOp())
                 && request.getOpts() != null && Boolean.TRUE.equals(request.getOpts().get("former"));
-        return !rollsBack || error instanceof NotSentException;
     }
 
     private static boolean isTemporary(Throwable ex) {
@@ -924,11 +922,12 @@ public final class TremulaClusterClient implements TremulaOperations {
                         .tlsName(node.tlsName())
                         .connectTimeout(connectTimeout)
                         .build();
+                pool.put(node.id(), created);
+                // Afterwards, because closeAll could have missed it otherwise.
                 if (closed) {
                     created.close();
                     throw new NotSentException("Cluster client is closed");
                 }
-                pool.put(node.id(), created);
                 return created;
             }
         }
