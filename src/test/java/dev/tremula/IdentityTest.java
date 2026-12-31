@@ -1,0 +1,214 @@
+package dev.tremula;
+
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
+import java.lang.reflect.Parameter;
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+class IdentityTest {
+    private static final Map<String, Object> ANN = Map.of("user", 17L);
+    /** A request with an identity of its own, which must not get through. */
+    private static final Request OTHER = Request.of("get", "a.b", null, Map.of("identity", "eve"));
+
+    private FakeServer server;
+    private TremulaClient client;
+    private TremulaClusterClient cluster;
+
+    @BeforeEach
+    void setUp() throws Exception {
+        server = new FakeServer();
+        client = TremulaClient.connect("127.0.0.1", server.port());
+        cluster = TremulaClusterClient.connect("127.0.0.1", server.port());
+    }
+
+    @AfterEach
+    void tearDown() throws Exception {
+        client.close();
+        cluster.close();
+        server.close();
+    }
+
+    @Test
+    void everyMethodOfAViewSendsTheIdentity() throws Exception {
+        assertTrue(callAll(client.withIdentity(ANN)) > 150);
+        assertTrue(callAll(cluster.withIdentity(ANN)) > 150);
+    }
+
+    /** Calls all that there is, so that this fails for a new operation that forgets the identity. */
+    private int callAll(Object view) throws Exception {
+        int count = 0;
+        for (Method method : view.getClass().getMethods()) {
+            if (method.getDeclaringClass() == Object.class || Modifier.isStatic(method.getModifiers())
+                    || method.isBridge() || method.getName().equals("unsubscribe")) {
+                continue;
+            }
+            Object[] arguments = Arrays.stream(method.getParameters()).map(IdentityTest::argument).toArray();
+            try {
+                method.invoke(view, arguments);
+            } catch (InvocationTargetException ignored) {
+                // The fake server only replies with null, which many operations don't expect.
+            }
+            long deadline = System.nanoTime() + 5_000_000_000L;
+            while (server.requests.isEmpty() && System.nanoTime() < deadline) {
+                Thread.sleep(1);
+            }
+            List<List<Object>> sent = server.take();
+            assertFalse(sent.isEmpty(), () -> method + " sent nothing");
+            for (List<Object> request : sent) {
+                assertEquals(ANN, FakeServer.opts(request).get("identity"), () -> method + " sent " + request);
+            }
+            count++;
+        }
+        return count;
+    }
+
+    private static Object argument(Parameter parameter) {
+        Class<?> type = parameter.getType();
+        String generic = parameter.getParameterizedType().getTypeName();
+        if (type == String.class) return "a.b";
+        if (type == byte[].class) return new byte[]{0x50, 0x48, 0, 0, 0, 1};
+        if (type == int.class) return 1;
+        if (type == long.class) return 1L;
+        if (type == double.class) return 1.0;
+        if (type == boolean.class) return true;
+        if (type == Request.class) return OTHER;
+        if (type == Class.class) return String.class;
+        if (type == Object.class) return "value";
+        if (type == Map.class) return Map.of("identity", "eve");
+        if (generic.contains("Request")) return List.of(OTHER);
+        if (generic.contains("List<java.util.List") || generic.contains("List<java.util.Map")) return List.of();
+        if (type == List.class || type == java.util.Collection.class) return List.of("a.c");
+        assertTrue(Set.of(SetOptions.class, PluginOptions.class, Duration.class, Long.class, Double.class).contains(type),
+                () -> "What to pass as " + parameter + "?");
+        return null;
+    }
+
+    @Test
+    void aBatchHasTheIdentityAsAWhole() {
+        for (TremulaCommands view : List.of(client.withIdentity("ann"), cluster.withIdentity("ann"))) {
+            view.batch(List.of(Request.of("set", "a.b", 1L), Request.of("get", "a.b")));
+            List<Object> sent = server.take().get(0);
+            assertEquals("ann", FakeServer.opts(sent).get("identity"));
+            assertEquals(List.of(List.of("set", "a.b", 1L), List.of("get", "a.b")), sent.get(2));
+        }
+    }
+
+    @Test
+    void nobodyIsRefused() {
+        for (Object nobody : new Object[]{null, Optional.empty(), Optional.of("ann"), new Object()}) {
+            assertThrows(RuntimeException.class, () -> client.withIdentity(nobody));
+            assertThrows(RuntimeException.class, () -> cluster.withIdentity(nobody));
+        }
+        assertThrows(IllegalArgumentException.class, () -> client.withIdentity(null));
+        assertThrows(IllegalArgumentException.class, () -> cluster.withIdentity(null));
+    }
+
+    @Test
+    void falsyIdentitiesAreSomebody() {
+        for (Object value : List.of(false, 0L, "", List.of(), Map.of())) {
+            client.withIdentity(value).get("a");
+            assertEquals(value, FakeServer.opts(server.take().get(0)).get("identity"));
+        }
+    }
+
+    @Test
+    void theIdentityCannotChangeAfterwards() {
+        Map<String, Object> user = new HashMap<>(Map.of("roles", new ArrayList<>(List.of("reader"))));
+        IdentifiedClient view = client.withIdentity(user);
+        user.put("roles", List.of("admin"));
+        view.get("a");
+        assertEquals(Map.of("roles", List.of("reader")), FakeServer.opts(server.take().get(0)).get("identity"));
+    }
+
+    @Test
+    void theClientItselfStaysTheApplication() throws Exception {
+        List<Thread> threads = new ArrayList<>();
+        for (int i = 0; i < 8; i++) {
+            TremulaCommands user = i % 2 == 0 ? client : cluster;
+            TremulaCommands view = i % 2 == 0 ? client.withIdentity("u" + i) : cluster.withIdentity("u" + i);
+            String name = "u" + i;
+            threads.add(new Thread(() -> {
+                for (int j = 0; j < 100; j++) {
+                    user.get("app.x");
+                    view.get(name + ".x");
+                }
+            }));
+        }
+        threads.forEach(Thread::start);
+        for (Thread thread : threads) {
+            thread.join();
+        }
+        List<List<Object>> sent = server.take();
+        assertEquals(1600, sent.size());
+        for (List<Object> request : sent) {
+            String root = ((String) request.get(1)).split("\\.")[0];
+            assertEquals(root.equals("app") ? null : root, FakeServer.opts(request).get("identity"));
+        }
+    }
+
+    @Test
+    void repeatedRequestsKeepIdentityAndWriteId() {
+        IdentifiedClusterClient view = cluster.withIdentity(ANN);
+        for (FakeServer.Failure failure : FakeServer.Failure.values()) {
+            server.failures.add(failure);
+            view.callMethod("sales.shoes.reserve", Map.of("quantity", 2L));
+            List<List<Object>> sent = server.take();
+            assertEquals(2, sent.size());
+            assertEquals(sent.get(0), sent.get(1));
+            assertEquals(ANN, FakeServer.opts(sent.get(1)).get("identity"));
+            assertNotNull(FakeServer.opts(sent.get(1)).get("write_id"));
+
+            server.failures.add(failure);
+            view.pipeline(List.of(Request.of("get", "a"), Request.of("call", "b.run")));
+            for (List<Object> request : server.take()) {
+                assertEquals(ANN, FakeServer.opts(request).get("identity"));
+                assertEquals(request.get(0).equals("call"), FakeServer.opts(request).containsKey("write_id"));
+            }
+        }
+    }
+
+    @Test
+    void aRollBackIsNotRepeated() {
+        Request rollBack = Request.of("plugin.attach", null, null, Map.of("pattern", "a.*", "name", "g", "former", true));
+        for (FakeServer.Failure failure : FakeServer.Failure.values()) {
+            server.failures.add(failure);
+            assertThrows(TremulaException.class, () -> cluster.pluginRollBack("a.*", "g"));
+            assertEquals(1, server.take().size());
+            server.failures.add(failure);
+            assertThrows(TremulaException.class, () -> cluster.pipeline(List.of(rollBack)));
+            assertEquals(1, server.take().size());
+
+            server.failures.add(failure);
+            cluster.pluginAttach("a.*", "g");
+            assertEquals(2, server.take().size());
+        }
+    }
+
+    @Test
+    void onlyWhatIsGivenIsSent() {
+        client.pluginAttach("a.*", "g");
+        client.pluginAttach("a.*", "g", PluginOptions.builder().component("c").settings("s").report(false)
+                .instructions(5).isolated(false).force(true).build());
+        List<List<Object>> sent = server.take();
+        assertEquals(Map.of("pattern", "a.*", "name", "g"), FakeServer.opts(sent.get(0)));
+        assertEquals(Map.of("pattern", "a.*", "name", "g", "component", "c", "settings", "s", "mode", "enforce",
+                "instructions", 5L, "isolated", false, "force", true), FakeServer.opts(sent.get(1)));
+
+        client.callMethod("a.run");
+        assertEquals(List.of("call", "a.run"), server.take().get(0));
+    }
+}

@@ -41,11 +41,10 @@ import java.util.concurrent.locks.ReentrantLock;
  * and {@code Push} frames strictly by request ID, allowing concurrent requests, pipelines,
  * and live subscriptions over a single connection.
  */
-public final class TremulaClient implements TremulaOperations {
+public final class TremulaClient extends TremulaConnection implements TremulaOperations {
     public static final int DEFAULT_PORT = 7420;
     public static final int MAX_PIPELINE_BATCH = 16_384;
     private static final int IO_BUFFER_SIZE = 16 * 1024;
-    private static final int DEFAULT_SUB_BUFFER = 64;
     private static final AtomicInteger CLIENT_COUNTER = new AtomicInteger(0);
 
     private final Closeable transport;
@@ -100,13 +99,25 @@ public final class TremulaClient implements TremulaOperations {
         shutDown("Client is closed", null);
     }
 
+    /**
+     * This client on behalf of somebody who uses the application, such as {@code Map.of("user", 17)}. What that means is up
+     * to the gates (see {@code guides/GATES.md} of the server). It uses the same connection, and can't close it.
+     *
+     * <pre>{@code
+     * client.withIdentity(session.userId()).get("orders.17");
+     * }</pre>
+     *
+     * @param identity anything that {@link Cbor} can encode, except {@code null}
+     * @throws IllegalArgumentException if there is no identity: a request without one is from the application itself, which
+     *                                  may do everything that its token allows
+     */
+    public IdentifiedClient withIdentity(Object identity) {
+        return new IdentifiedClient(this, identity);
+    }
+
     // --- Core RPC, Prepared Paths, No-Reply & Pipelining ---
 
     @Override
-    public Object call(Request request) {
-        return call(request, false, null);
-    }
-
     public Object call(Request request, boolean forwarded, Duration timeout) {
         Objects.requireNonNull(request, "request");
         int flags = forwarded ? Frame.FLAG_FORWARDED : Frame.FLAG_NONE;
@@ -129,22 +140,11 @@ public final class TremulaClient implements TremulaOperations {
         }
     }
 
-    /**
-     * Prepares a path template on this connection and returns the 6-byte {@code "PH"} handle.
-     */
-    public byte[] preparePath(String path) {
-        Objects.requireNonNull(path, "path");
-        return (byte[]) call(Request.of("path.prepare", path));
-    }
-
-    /**
-     * Sends a request with {@code NO_REPLY} (id 0) without waiting for a server reply.
-     */
-    public void sendNoReply(String op, String path, Object value, Map<String, Object> opts) {
+    @Override
+    void sendNoReply(Request request) {
         if (closed) {
             throw new NotSentException(closeReason != null ? closeReason : "Connection closed", closeCause);
         }
-        Request request = Request.of(op, path, value, opts);
         Frame frame = new Frame(Frame.Type.REQUEST, Frame.CONNECTION_ID, request.encode(), Frame.FLAG_NO_REPLY);
         writeFrames(List.of(frame));
     }
@@ -185,41 +185,7 @@ public final class TremulaClient implements TremulaOperations {
 
     // --- Live Push Subscriptions ---
 
-    public TremulaSubscription watch() {
-        return watch(".", DEFAULT_SUB_BUFFER);
-    }
-
-    public TremulaSubscription watch(String path) {
-        return watch(path, DEFAULT_SUB_BUFFER);
-    }
-
-    public TremulaSubscription watch(String path, int bufferSize) {
-        return subscribe(Request.of("watch", path != null ? path : "."), bufferSize, false);
-    }
-
-    public TremulaSubscription streamFollow(String path) {
-        return streamFollow(path, "$", DEFAULT_SUB_BUFFER);
-    }
-
-    public TremulaSubscription streamFollow(String path, String after) {
-        return streamFollow(path, after, DEFAULT_SUB_BUFFER);
-    }
-
-    public TremulaSubscription streamFollow(String path, String after, int bufferSize) {
-        Objects.requireNonNull(path, "path");
-        Map<String, Object> opts = Map.of("after", after != null ? after : "$");
-        return subscribe(Request.of("stream.follow", path, null, opts), bufferSize, false);
-    }
-
-    public TremulaSubscription liveQuery(String queryPath) {
-        return liveQuery(queryPath, DEFAULT_SUB_BUFFER);
-    }
-
-    public TremulaSubscription liveQuery(String queryPath, int bufferSize) {
-        Objects.requireNonNull(queryPath, "queryPath");
-        return subscribe(Request.of("live_query", queryPath), bufferSize, false);
-    }
-
+    @Override
     TremulaSubscription subscribe(Request request, int bufferSize, boolean forwarded) {
         int flags = forwarded ? Frame.FLAG_FORWARDED : Frame.FLAG_NONE;
         CompletableFuture<Frame> replyFuture = new CompletableFuture<>();
@@ -261,9 +227,7 @@ public final class TremulaClient implements TremulaOperations {
         }
     }
 
-    /**
-     * Unsubscribes from a live subscription. Returns {@code false} if already closed.
-     */
+    @Override
     public boolean unsubscribe(TremulaSubscription sub) {
         Objects.requireNonNull(sub, "sub");
         stateLock.lock();
