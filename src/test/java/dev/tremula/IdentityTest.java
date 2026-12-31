@@ -4,11 +4,13 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
+import java.io.IOException;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import java.lang.reflect.Parameter;
 import java.time.Duration;
+import java.util.AbstractList;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
@@ -16,6 +18,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.stream.IntStream;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -196,6 +200,74 @@ class IdentityTest {
             cluster.pluginAttach("a.*", "g");
             assertEquals(2, server.take().size());
         }
+    }
+
+    /** The other node certainly hasn't got its request, but that says nothing about the roll back. */
+    @Test
+    void aRollBackIsNotRepeatedBecauseOfAnotherNode() throws Exception {
+        try (FakeServer other = new FakeServer()) {
+            server.nodes = other.nodes = List.of(server, other);
+            try (TremulaClusterClient two = TremulaClusterClient.connect("127.0.0.1", server.port())) {
+                String here = keyOf(two, 0);
+                String there = keyOf(two, 1);
+                two.pipeline(List.of(Request.of("get", here), Request.of("get", there)));
+                server.take();
+                AtomicBoolean done = new AtomicBoolean();
+                // Encoded after the connection was chosen, and before it is used.
+                List<Object> value = new AbstractList<>() {
+                    @Override
+                    public Object get(int index) {
+                        throw new IndexOutOfBoundsException();
+                    }
+
+                    @Override
+                    public int size() {
+                        if (done.compareAndSet(false, true)) {
+                            try {
+                                other.disconnect();
+                                Thread.sleep(200);
+                            } catch (IOException | InterruptedException ex) {
+                                throw new AssertionError(ex);
+                            }
+                        }
+                        return 0;
+                    }
+                };
+                server.failures.add(FakeServer.Failure.DISCONNECT);
+                // The path only decides where it goes.
+                Request rollBack = Request.of("plugin.attach", here, null, Map.of("former", true));
+                assertThrows(TremulaException.class, () -> two.pipeline(List.of(rollBack, Request.of("set", there, value))));
+                assertTrue(done.get());
+                assertEquals(1, server.take().stream().filter(request -> request.get(0).equals("plugin.attach")).count());
+            }
+        }
+    }
+
+    private static String keyOf(TremulaClusterClient client, int node) {
+        return IntStream.range(0, 100).mapToObj(i -> "k" + i)
+                .filter(key -> client.getRouter().routeSlot(key) % 2 == node).findFirst().orElseThrow();
+    }
+
+    @Test
+    void aPipelineOfWhichSomethingWasSentDoesNotClaimOtherwise() {
+        List<Request> requests = new AbstractList<>() {
+            @Override
+            public Request get(int index) {
+                if (index == TremulaClient.MAX_PIPELINE_BATCH) {
+                    client.close();
+                }
+                return Request.of("get", "a");
+            }
+
+            @Override
+            public int size() {
+                return TremulaClient.MAX_PIPELINE_BATCH + 1;
+            }
+        };
+        TremulaException error = assertThrows(TremulaException.class, () -> client.pipeline(requests));
+        assertFalse(error instanceof NotSentException);
+        assertEquals(TremulaClient.MAX_PIPELINE_BATCH, server.take().size());
+        assertThrows(NotSentException.class, () -> client.pipeline(List.of(Request.of("get", "a"))));
     }
 
     @Test
